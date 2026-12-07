@@ -442,7 +442,7 @@ So now we have to maintain an inventory of the projects _and_ the projects thems
 By contrast, `strict-approval-rules.nix` uses [Terranix] to filter `config.resource.gitlab_project` directly and
 generate one approval rule for each match.
 
-Because `config` holds the merged project definitions (*including values contributed or overridden by other modules*)
+Because `config` holds the merged project definitions (_including values contributed or overridden by other modules_)
 there is no separate project inventory to maintain and no duplication, making it more natural and less error-prone in
 the long run. This example shows a clear boundary between the languages: [HCL] can parameterise and iterate over data
 **we provide**, while the [Nix module system] can derive new resources **from its composed configuration**.
@@ -895,7 +895,7 @@ Convinced now ? If not, then I did not explain myself well :smile: !
 
 ## Acknowledgements
 
-Many thanks to [Simon Shine] and "*Bobbeh*" for reviewing an early draft and sharing their feedback. Any opinions or
+Many thanks to [Simon Shine] and "_Bobbeh_" for reviewing an early draft and sharing their feedback. Any opinions or
 mistakes that remain are mine.
 
 [OpenTofu]: https://opentofu.org/
