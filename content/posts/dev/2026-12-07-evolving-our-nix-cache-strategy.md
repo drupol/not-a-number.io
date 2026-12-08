@@ -592,7 +592,7 @@ Compare the October 2026 configuration with the updated version:
 ```yaml {lineNos=inline}
 nix-flake-check:
   variables:
-    NIX_CACHE_DIR: ".nix-cache"
+    NIX_CACHE_DIR: "$CI_PROJECT_DIR/.nix-cache"
   image: $CI_REGISTRY/<group>/<project>/custom-nix-image:<tag>@sha256:<digest>
   cache:
     key: "nix-$CI_COMMIT_REF_SLUG"
@@ -601,11 +601,11 @@ nix-flake-check:
     paths:
       - "$NIX_CACHE_DIR/"
   before_script:
-    - gitlab-ci-nix-cache before_script "$CI_PROJECT_DIR/$NIX_CACHE_DIR"
+    - gitlab-ci-nix-cache before_script "$NIX_CACHE_DIR"
   script:
     - nix flake check --print-out-paths > nix-out-paths
   after_script:
-    - gitlab-ci-nix-cache after_script "$CI_PROJECT_DIR/$NIX_CACHE_DIR"
+    - gitlab-ci-nix-cache after_script "$NIX_CACHE_DIR"
 ```
 
 {{< /tab >}}
