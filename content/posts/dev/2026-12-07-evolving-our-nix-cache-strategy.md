@@ -591,8 +591,6 @@ Compare the October 2026 configuration with the updated version:
 
 ```yaml {lineNos=inline}
 nix-flake-check:
-  variables:
-    NIX_CACHE_DIR: "$CI_PROJECT_DIR/.nix-cache"
   image: $CI_REGISTRY/<group>/<project>/custom-nix-image:<tag>@sha256:<digest>
   cache:
     key: "nix-$CI_COMMIT_REF_SLUG"
@@ -600,6 +598,8 @@ nix-flake-check:
       - "nix-$CI_DEFAULT_BRANCH"
     paths:
       - "$NIX_CACHE_DIR/"
+  variables:
+    NIX_CACHE_DIR: "$CI_PROJECT_DIR/.nix-cache"
   before_script:
     - gitlab-ci-nix-cache before_script "$NIX_CACHE_DIR"
   script:
@@ -614,11 +614,6 @@ nix-flake-check:
 
 ```yaml {lineNos=inline}
 nix-flake-check:
-  variables:
-    NIX_CACHE_DIR: "$CI_PROJECT_DIR/.nix-cache"
-    NIX_OUT_PATHS_FILE: "$CI_PROJECT_DIR/.nix-out-paths"
-    NIX_CONF_EXTRA_SUBSTITUTERS: "file://$CI_PROJECT_DIR/.nix-cache?priority=10&trusted=true http://internal-binary-cache?priority=20&trusted=true"
-    NIX_CACHE_UPLOAD_URL: "file://$CI_PROJECT_DIR/.nix-cache?compression=zstd http://internal-binary-cache/upload?compression=zstd"
   image: $CI_REGISTRY/<group>/<project>/custom-nix-image:<tag>@sha256:<digest>
   cache:
     key: "nix-$CI_COMMIT_REF_SLUG"
@@ -626,6 +621,11 @@ nix-flake-check:
       - "nix-$CI_DEFAULT_BRANCH"
     paths:
       - "$NIX_CACHE_DIR/"
+  variables:
+    NIX_CACHE_DIR: "$CI_PROJECT_DIR/.nix-cache"
+    NIX_OUT_PATHS_FILE: "$CI_PROJECT_DIR/.nix-out-paths"
+    NIX_CONF_EXTRA_SUBSTITUTERS: "file://$CI_PROJECT_DIR/.nix-cache?priority=10&trusted=true http://internal-binary-cache?priority=20&trusted=true"
+    NIX_CACHE_UPLOAD_URL: "file://$CI_PROJECT_DIR/.nix-cache?compression=zstd http://internal-binary-cache/upload?compression=zstd"
   before_script:
     - gitlab-ci-nix-cache before_script
   script:
