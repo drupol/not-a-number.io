@@ -729,8 +729,6 @@ nix-build:
     NIX_CACHE_UPLOAD_URL: "http://internal-binary-cache/upload?compression=zstd"
   before_script:
     - gitlab-ci-nix-cache before_script
-  after_script:
-    - gitlab-ci-nix-cache after_script
   script:
     - nix build .#project
 ```
@@ -746,7 +744,7 @@ synthetic `checks.gitlab-cache` derivation in every repository ?_
 Back then, to keep `treefmt` formatters and flake inputs in GitLab's cache, I had to add a `cache.nix` module to each
 project.
 
-<details>https://discourse.nixos.org/t/prs-in-distress/3604/148
+<details>
 <summary>The <code>cache.nix</code> workaround from the previous article (now completely gone!)</summary>
 
 ```nix {lineNos=inline}
