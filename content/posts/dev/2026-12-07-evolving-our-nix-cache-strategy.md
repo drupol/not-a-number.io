@@ -11,7 +11,7 @@ featureimage: images/milky-way-2026.jpg
 images:
   - images/milky-way-2026.jpg
 featureimagecaption: "'Sa bia de sa palla', photo taken the 12th of August 2026, in a very nice place."
-draft: true
+draft: false
 ---
 
 {{< abbr title="Too Long; Didn't Read" >}}TL;DR{{</>}}: _We replaced our Nginx caching proxy with [`ncps`] so one
