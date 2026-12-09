@@ -138,11 +138,14 @@ scripts so pipelines could use one or several caches cleanly.
 On the CI side, the first change was to decouple `gitlab-ci-nix-cache` from GitLab's local cache directory.
 
 Instead of taking a positional directory path, the script now accepts only one argument: `before_script` or
-`after_script`. All configuration comes from 3 environment variables only:
+`after_script`. All configuration comes from 4 environment variables:
 
 - `$NIX_CONF_EXTRA_SUBSTITUTERS`: a whitespace-separated list of [Nix store URLs] to append to `/etc/nix/nix.conf` as
   [`extra-substituters`]. Each {{< abbr title="Uniform Resource Locator" >}}URL{{</>}} can carry query parameters such
-  as `?priority=10&trusted=true`.
+  as `?priority=10&trusted=true` or `?priority=20`.
+- `$NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS`: a whitespace-separated list of public keys to append to `/etc/nix/nix.conf` as
+  [`extra-trusted-public-keys`]. This lets Nix check cryptographic signatures from caches such as [`ncps`] without
+  bypassing signature verification.
 - `$NIX_OUT_PATHS_FILE`: the file that stores the list of build output paths to publish during `after_script`, one per line.
 - `$NIX_CACHE_UPLOAD_URL`: a whitespace-separated list of [Nix store URLs] that receive the build output closures, with
   optional parameters such as `?compression=zstd`.
@@ -159,7 +162,8 @@ directly.
 
 ### Safe array parsing and opt-in behaviour
 
-Both `$NIX_CONF_EXTRA_SUBSTITUTERS` and `$NIX_CACHE_UPLOAD_URL` can hold several URLs separated by spaces:
+`$NIX_CONF_EXTRA_SUBSTITUTERS`, `$NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS` and `$NIX_CACHE_UPLOAD_URL` can each hold several
+values separated by spaces:
 
 ```bash {lineNos=inline}
 local -a substituters=()
@@ -167,7 +171,8 @@ IFS=$' \t\n' read -r -d '' -a substituters < <(printf '%s\0' "$NIX_CONF_EXTRA_SU
 ```
 
 The script also treats every feature as **opt-in**. Small guard functions check whether each variable is set and
-non-blank. If `$NIX_CONF_EXTRA_SUBSTITUTERS` is unset, `before_script` prints a short message and returns `0`. If
+non-blank. In `before_script`, `$NIX_CONF_EXTRA_SUBSTITUTERS` and `$NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS` are handled
+independently: if either one is unset or blank, the script prints a short message and skips it cleanly. If
 `$NIX_CACHE_UPLOAD_URL` is unset, `after_script` skips all cache publication cleanly. Otherwise, `after_script` runs 2
 independent steps: `upload_out_paths` (skipped cleanly when `$NIX_OUT_PATHS_FILE` is unset or empty) and
 `upload_flake_archive` (skipped cleanly when no `flake.nix` exists in the current directory).
@@ -175,7 +180,7 @@ independent steps: `upload_out_paths` (skipped cleanly when `$NIX_OUT_PATHS_FILE
 ### Collapsible GitLab CI log sections
 
 Uploading hundreds of store paths produces long logs. To keep job output readable, `nix-cache.sh` wraps each
-substituter setup and each cache upload in [GitLab CI custom collapsible sections]:
+substituter setup, public key setup and cache upload in [GitLab CI custom collapsible sections]:
 
 ```bash {lineNos=inline}
 section_start() {
@@ -201,7 +206,7 @@ blank lines. Deduplication matters now, because a job can run several Nix builds
 Next, the script loops through every URL in `$NIX_CACHE_UPLOAD_URL` and runs:
 
 ```bash {lineNos=inline}
-if nix copy --no-check-sigs --to "$upload_url" "${out_paths[@]}"; then
+if nix copy --to "$upload_url" "${out_paths[@]}"; then
   echo "Finished publishing build output closures to $upload_url"
 else
   report_fail
@@ -225,7 +230,7 @@ To handle this centrally in `after_script`, `nix-cache.sh` defines a second help
 `$NIX_CACHE_UPLOAD_URL`:
 
 ```bash {lineNos=inline}
-if nix flake archive --no-check-sigs --no-update-lock-file --to "$upload_url" .; then
+if nix flake archive --no-update-lock-file --to "$upload_url" .; then
   echo "Finished archiving flake inputs to $upload_url"
 else
   report_fail
@@ -261,7 +266,11 @@ section_end() {
 }
 
 extra_substituters_enabled() {
-  [[ -n ${NIX_CONF_EXTRA_SUBSTITUTERS:-} ]]
+  [[ -n ${NIX_CONF_EXTRA_SUBSTITUTERS:-} && -n ${NIX_CONF_EXTRA_SUBSTITUTERS//[[:space:]]/} ]]
+}
+
+extra_trusted_public_keys_enabled() {
+  [[ -n ${NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS:-} && -n ${NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS//[[:space:]]/} ]]
 }
 
 out_paths_file_enabled() {
@@ -312,7 +321,7 @@ upload_out_paths() {
     section_name="nix_cache_upload_${index}"
 
     section_start "$section_name" "Uploading Nix paths to cache ($upload_url)..."
-    if nix copy --no-check-sigs --to "$upload_url" "${out_paths[@]}"; then
+    if nix copy --to "$upload_url" "${out_paths[@]}"; then
       echo "Finished publishing build output closures to $upload_url"
     else
       report_fail
@@ -338,7 +347,7 @@ upload_flake_archive() {
     section_name="nix_flake_archive_${index}"
 
     section_start "$section_name" "Archiving flake inputs to cache ($upload_url)..."
-    if nix flake archive --no-check-sigs --no-update-lock-file --to "$upload_url" .; then
+    if nix flake archive --no-update-lock-file --to "$upload_url" .; then
       echo "Finished archiving flake inputs to $upload_url"
     else
       report_fail
@@ -349,36 +358,57 @@ upload_flake_archive() {
 }
 
 before_script() {
-  if ! extra_substituters_enabled; then
-    echo "No Nix extra substituters configured; skipping"
-    return 0
-  fi
+  local nix_conf="${NIX_CONF_FILE:-/etc/nix/nix.conf}"
 
-  local -a substituters=()
-  IFS=$' \t\n' read -r -d '' -a substituters < <(printf '%s\0' "$NIX_CONF_EXTRA_SUBSTITUTERS")
+  if extra_substituters_enabled; then
+    local -a substituters=()
+    IFS=$' \t\n' read -r -d '' -a substituters < <(printf '%s\0' "$NIX_CONF_EXTRA_SUBSTITUTERS")
 
-  if [[ ${#substituters[@]} -eq 0 ]]; then
-    echo "No Nix extra substituters configured; skipping"
-    return 0
-  fi
+    local index=0
+    local substituter
+    local section_name
+    for substituter in "${substituters[@]}"; do
+      index=$((index + 1))
+      section_name="nix_extra_substituter_${index}"
 
-  local index=0
-  local substituter
-  local section_name
-  for substituter in "${substituters[@]}"; do
-    index=$((index + 1))
-    section_name="nix_extra_substituter_${index}"
-
-    section_start "$section_name" "Setting up extra substituter ($substituter)..."
-    if printf 'extra-substituters = %s\n' "$substituter" >>/etc/nix/nix.conf; then
-      echo "Nix will use $substituter as an additional substituter"
-    else
-      report_fail
+      section_start "$section_name" "Setting up extra substituter ($substituter)..."
+      if printf 'extra-substituters = %s\n' "$substituter" >>"$nix_conf"; then
+        echo "Nix will use $substituter as an additional substituter"
+      else
+        report_fail
+        section_end "$section_name"
+        return 1
+      fi
       section_end "$section_name"
-      return 1
-    fi
-    section_end "$section_name"
-  done
+    done
+  else
+    echo "No Nix extra substituters configured; skipping"
+  fi
+
+  if extra_trusted_public_keys_enabled; then
+    local -a trusted_public_keys=()
+    IFS=$' \t\n' read -r -d '' -a trusted_public_keys < <(printf '%s\0' "$NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS")
+
+    local index=0
+    local public_key
+    local section_name
+    for public_key in "${trusted_public_keys[@]}"; do
+      index=$((index + 1))
+      section_name="nix_extra_trusted_public_key_${index}"
+
+      section_start "$section_name" "Setting up extra trusted public key ($public_key)..."
+      if printf 'extra-trusted-public-keys = %s\n' "$public_key" >>"$nix_conf"; then
+        echo "Nix will trust $public_key as an additional public key"
+      else
+        report_fail
+        section_end "$section_name"
+        return 1
+      fi
+      section_end "$section_name"
+    done
+  else
+    echo "No Nix extra trusted public keys configured; skipping"
+  fi
 }
 
 after_script() {
@@ -441,23 +471,47 @@ registered `post-build-hook.sh` directly inside `nixConf`:
 
 ```nix {lineNos=inline}
 {
+  lib,
   callPackage,
+  coreutils,
   dockerTools,
   glab,
   inputs,
+  nix,
   writeShellApplication,
   ...
 }:
+let
+  nixCacheScript = writeShellApplication {
+    name = "gitlab-ci-nix-cache";
+    runtimeInputs = [
+      coreutils
+      nix
+    ];
+    text = builtins.readFile ./scripts/nix-cache.sh;
+  };
+
+  postBuildHook = writeShellApplication {
+    name = "post-build-hook";
+    runtimeInputs = [
+      coreutils
+      nix
+    ];
+    text = builtins.readFile ./scripts/post-build-hook.sh;
+  };
+in
 dockerTools.buildImage {
   name = "custom-nix-image";
 
   fromImage = callPackage "${inputs.nix-docker}/docker.nix" {
+    inherit nix;
+
     nixConf = {
       download-buffer-size = "524288000";
       experimental-features = "nix-command flakes";
       http-connections = 0;
       max-substitution-jobs = 0;
-      post-build-hook = "post-build-hook";
+      post-build-hook = lib.getExe postBuildHook;
 
       trusted-users = [
         "root"
@@ -469,14 +523,8 @@ dockerTools.buildImage {
 
     extraPkgs = [
       glab
-      (writeShellApplication {
-        name = "gitlab-ci-nix-cache";
-        text = builtins.readFile ./scripts/nix-cache.sh;
-      })
-      (writeShellApplication {
-        name = "post-build-hook";
-        text = builtins.readFile ./scripts/post-build-hook.sh;
-      })
+      nixCacheScript
+      postBuildHook
     ];
   };
 }
@@ -484,8 +532,8 @@ dockerTools.buildImage {
 
 {{< /figure-code >}}
 
-Putting `post-build-hook = "post-build-hook"` in the image changed how our CI jobs look. A `nix flake check` job no
-longer needs `--print-out-paths` or output redirection:
+Putting `post-build-hook` in the image changed how our CI jobs look. A `nix flake check` job no longer needs
+`--print-out-paths` or output redirection:
 
 {{< tabs >}}
 
@@ -519,8 +567,8 @@ This also fixes 3 limitations at once:
   cache automatically without extra flags.
 - **Intermediate derivations included**: Nix invokes the hook after every local build, not only for the final top-level
   output.
-- **No longer locked to Nix 2.35 for `--print-out-paths`**: We still run Nix 2.35 in our image, but our caching
-  mechanism no longer depends on that command-line flag.
+- **No longer locked to Nix 2.35 for `--print-out-paths`**: Our image now uses the default Nix version from Nixpkgs,
+  because our caching mechanism no longer depends on that command-line flag.
 
 {{< alert icon="comment" >}}
 The best caching code in a CI job script is no caching code at all !
@@ -536,8 +584,6 @@ on the environment variables set in the Gitlab job**.
 <summary>The complete <code>post-build-hook.sh</code> script</summary>
 
 ```bash {lineNos=inline}
-set -eu
-
 [[ -n ${OUT_PATHS:-} ]] || exit 0
 
 declare -a out_paths=()
@@ -559,7 +605,7 @@ IFS=$' \t\n' read -r -d '' -a upload_urls < <(printf '%s\0' "$NIX_CACHE_UPLOAD_U
 
 for upload_url in "${upload_urls[@]}"; do
   echo "Uploading paths to $upload_url: ${out_paths[*]}"
-  if ! nix copy --no-check-sigs --to "$upload_url" "${out_paths[@]}"; then
+  if ! nix copy --to "$upload_url" "${out_paths[@]}"; then
     echo "Warning: failed to upload paths to $upload_url; continuing" >&2
   fi
 done
@@ -614,8 +660,8 @@ I prefer this mode for standard GitLab CI jobs for 3 reasons:
 ### Mode 2: Immediate upload mode (`$NIX_OUT_PATHS_FILE` is unset, `$NIX_CACHE_UPLOAD_URL` is set)
 
 If `$NIX_OUT_PATHS_FILE` is unset and `$NIX_CACHE_UPLOAD_URL` is set, the hook switches to **immediate upload mode**. As
-soon as Nix builds a derivation, the hook runs `nix copy --no-check-sigs --to "$upload_url" "${out_paths[@]}"` for each
-URL in `$NIX_CACHE_UPLOAD_URL`.
+soon as Nix builds a derivation, the hook runs `nix copy --to "$upload_url" "${out_paths[@]}"` for each URL in
+`$NIX_CACHE_UPLOAD_URL`.
 
 This mode opens the door to workflows where `after_script` is absent or too late:
 
@@ -682,8 +728,9 @@ nix-flake-check:
   variables:
     NIX_CACHE_DIR: "$CI_PROJECT_DIR/.nix-cache"
     NIX_OUT_PATHS_FILE: "$CI_PROJECT_DIR/.nix-out-paths"
-    NIX_CONF_EXTRA_SUBSTITUTERS: "file://$CI_PROJECT_DIR/.nix-cache?priority=10&trusted=true http://internal-binary-cache?priority=20&trusted=true"
     NIX_CACHE_UPLOAD_URL: "file://$CI_PROJECT_DIR/.nix-cache?compression=zstd http://internal-binary-cache/upload?compression=zstd"
+    NIX_CONF_EXTRA_SUBSTITUTERS: "file://$CI_PROJECT_DIR/.nix-cache?priority=10&trusted=true http://internal-binary-cache?priority=20"
+    NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS: "internal-binary-cache:<base64-public-key>"
   before_script:
     - gitlab-ci-nix-cache before_script
   script:
@@ -696,26 +743,28 @@ nix-flake-check:
 
 {{< /tabs >}}
 
-Look closely at `$NIX_CONF_EXTRA_SUBSTITUTERS` and `$NIX_CACHE_UPLOAD_URL`. Both variables accept **one or several
-caches**, separated by whitespace. In the job above, we configure **2** caches in priority order, which creates a
-tiered binary cache:
+Look closely at `$NIX_CONF_EXTRA_SUBSTITUTERS`, `$NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS` and `$NIX_CACHE_UPLOAD_URL`. All
+3 variables accept **1 or several values**, separated by whitespace. In the job above, we configure **2** caches in
+priority order, which creates a tiered binary cache:
 
 1. **Priority 10 — Local GitLab cache (`file://$CI_PROJECT_DIR/.nix-cache`)**: Nix checks the local disk first. If GitLab
    already extracted the store path, Nix copies it locally without any network traffic.
 2. **Priority 20 — Shared HTTP binary cache (`http://internal-binary-cache`)**: If the local cache misses (for example,
-   on a brand-new project or after a cache eviction), Nix queries our shared [`ncps`] server.
+   on a brand-new project or after a cache eviction), Nix queries our shared [`ncps`] server and checks its
+   cryptographic signatures against the public key in `$NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS` (notice there is no
+   `trusted=true` on this URL).
 3. **Priority 40 — Upstream `cache.nixos.org`**: Only paths missing from all configured substituters ever leave our
    network.
 
 In this job, `$NIX_CACHE_UPLOAD_URL` also lists 2 targets, so Nix writes compressed closures (`?compression=zstd`) to
-both the local GitLab cache directory and the shared HTTP binary cache. Any job can adjust either variable to use a
+both the local GitLab cache directory and the shared HTTP binary cache. Any job can adjust these variables to use a
 single cache, add more caches, or turn uploads off.
 
 From start to finish, a job running in deferred mode now follows these steps:
 
 {{< steps >}}
 {{< step number="1" title="Restore the GitLab cache" >}}GitLab restores `$CI_PROJECT_DIR/.nix-cache` using the branch key or `fallback_keys`.{{< /step >}}
-{{< step number="2" title="Register extra substituters" >}}`gitlab-ci-nix-cache before_script` appends every URL from `$NIX_CONF_EXTRA_SUBSTITUTERS` to `/etc/nix/nix.conf`.{{< /step >}}
+{{< step number="2" title="Register substituters and public keys" >}}`gitlab-ci-nix-cache before_script` appends URLs from `$NIX_CONF_EXTRA_SUBSTITUTERS` and keys from `$NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS` to `/etc/nix/nix.conf`.{{< /step >}}
 {{< step number="3" title="Run plain Nix commands" >}}The job runs `nix flake check` or `nix build` with no `--print-out-paths` flags.{{< /step >}}
 {{< step number="4" title="Record built store paths" >}}After each local build, `post-build-hook.sh` appends `$OUT_PATHS` to `$NIX_OUT_PATHS_FILE`.{{< /step >}}
 {{< step number="5" title="Upload closures and flake inputs" >}}`gitlab-ci-nix-cache after_script` deduplicates `$NIX_OUT_PATHS_FILE` with `sort -u`, runs `nix copy` for each target in `$NIX_CACHE_UPLOAD_URL`, and runs `nix flake archive` when `flake.nix` is present.{{< /step >}}
@@ -738,23 +787,28 @@ CI->>Scripts: Run gitlab-ci-nix-cache before_script
 alt NIX_CONF_EXTRA_SUBSTITUTERS is set
 Note over Scripts: Append each URL as extra-substituters to /etc/nix/nix.conf (one section per URL)
 else Not set
-Note over Scripts: Keep default /etc/nix/nix.conf
+Note over Scripts: Skip extra substituters
+end
+alt NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS is set
+Note over Scripts: Append each key as extra-trusted-public-keys to /etc/nix/nix.conf (one section per key)
+else Not set
+Note over Scripts: Skip extra trusted public keys
 end
 Scripts-->>CI: Return (exit 0, or 1 on write error)
 
 CI->>Nix: Run script (nix flake check or nix build)
-Note over Nix: Read /etc/nix/nix.conf (substituters and post-build-hook.sh)
+Note over Nix: Read /etc/nix/nix.conf (substituters, trusted public keys and post-build-hook)
 
 loop More derivations are needed
 alt Output is in a substituter cache (cache hit)
 Note over Nix: Download NAR in priority order into /nix/store (no local build, hook does not run)
 else Cache miss
 Note over Nix: Build derivation locally and write OUT_PATHS to /nix/store
-Nix->>Scripts: Run post-build-hook.sh synchronously with OUT_PATHS
+Nix->>Scripts: Run post-build-hook synchronously with OUT_PATHS
 alt NIX_OUT_PATHS_FILE is set (deferred mode)
 Note over Scripts: Create parent directory if needed and append OUT_PATHS to NIX_OUT_PATHS_FILE (warn on error)
 else NIX_CACHE_UPLOAD_URL is set (immediate mode)
-Note over Scripts: For each upload URL, run nix copy --no-check-sigs (warn and continue on error)
+Note over Scripts: For each upload URL, run nix copy (warn and continue on error)
 else Neither variable is set (disabled mode)
 Note over Scripts: Do not upload
 end
@@ -767,12 +821,12 @@ CI->>Scripts: Run gitlab-ci-nix-cache after_script (pass or fail)
 alt NIX_CACHE_UPLOAD_URL is set
 alt NIX_OUT_PATHS_FILE is set and non-empty
 Note over Scripts: Read NIX_OUT_PATHS_FILE, remove duplicates (sort -u) and ignore empty lines
-Note over Scripts: For each upload URL, open a section and run nix copy --no-check-sigs (warn and continue on error)
+Note over Scripts: For each upload URL, open a section and run nix copy (warn and continue on error)
 else No out paths to publish
 Note over Scripts: Skip build output publication
 end
 alt flake.nix exists in current directory
-Note over Scripts: For each upload URL, open a section and run nix flake archive --no-check-sigs --no-update-lock-file (warn and continue on error)
+Note over Scripts: For each upload URL, open a section and run nix flake archive --no-update-lock-file (warn and continue on error)
 else No flake.nix
 Note over Scripts: Skip flake archive
 end
@@ -792,8 +846,9 @@ or `after_script`:
 nix-build:
   image: $CI_REGISTRY/<group>/<project>/custom-nix-image:<tag>@sha256:<digest>
   variables:
-    NIX_CONF_EXTRA_SUBSTITUTERS: "http://internal-binary-cache?priority=20&trusted=true"
     NIX_CACHE_UPLOAD_URL: "http://internal-binary-cache/upload?compression=zstd"
+    NIX_CONF_EXTRA_SUBSTITUTERS: "http://internal-binary-cache?priority=20"
+    NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS: "internal-binary-cache:<base64-public-key>"
   before_script:
     - gitlab-ci-nix-cache before_script
   script:
@@ -862,7 +917,7 @@ it, and normal build output closures do not include it either. Without the `inpu
 every fresh runner downloaded the flake inputs from upstream on every run.
 
 Instead of bringing `cache.nix` back into every repository, I fixed the gap centrally by adding
-`nix flake archive --no-check-sigs --no-update-lock-file --to "$upload_url" .` to `gitlab-ci-nix-cache after_script`.
+`nix flake archive --no-update-lock-file --to "$upload_url" .` to `gitlab-ci-nix-cache after_script`.
 
 Now **both** halves of the old `checks.gitlab-cache` workaround have clean, automatic replacements:
 
@@ -893,6 +948,9 @@ about what changed and what still requires attention.
   `inputDerivation` and [`linkFarm`].
 - **Automatic flake input caching**: When `flake.nix` is present, `gitlab-ci-nix-cache after_script` runs
   [`nix flake archive`] so fresh runners fetch locked inputs from our caches instead of downloading them on every run.
+- **Verified signatures for our shared cache**: `gitlab-ci-nix-cache before_script` registers [`ncps`]'s public key via
+  `$NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS`. Both scripts no longer pass `--no-check-sigs`, and our HTTP substituter no
+  longer needs `trusted=true`.
 - **Clean job scripts**: Consuming repositories run standard Nix commands with zero caching flags or output
   redirection.
 - **1 or more cache backends**: A job can read from and write to any combination of local `file://` caches, HTTP
@@ -998,9 +1056,9 @@ Running after_script 00:08
 Running after script...
 
 $ gitlab-ci-nix-cache after_script
-Uploading Nix paths to cache (file:///builds/<redacted>/.nix-cache?compression=zstd)... 
+Uploading Nix paths to cache (file:///builds/<redacted>/.nix-cache?compression=zstd)...
 Finished publishing build output closures to file:///builds/<redacted>/.nix-cache?compression=zstd
-Uploading Nix paths to cache (http://<internal-redacted-ip>/upload?compression=zstd)... 
+Uploading Nix paths to cache (http://<internal-redacted-ip>/upload?compression=zstd)...
 Finished publishing build output closures to http://<internal-redacted-ip>/upload?compression=zstd
 Archiving flake inputs to cache (file:///builds/<redacted>/.cache?compression=zstd)...
 Archiving flake inputs to cache (http://<internal-redacted-ip>/upload?compression=zstd)...
@@ -1025,22 +1083,23 @@ Duration 57 seconds
    those tools in its closure for every cache listed in `$NIX_CACHE_UPLOAD_URL`. Flake inputs are handled separately by
    [`nix flake archive`] in `after_script`, while store paths substituted directly from upstream without a local build
    are served by whichever shared or pull-through caches you list in `$NIX_CONF_EXTRA_SUBSTITUTERS`.
-2. **Unsigned store paths (`--no-check-sigs` and `trusted=true`)**: Both scripts currently pass `--no-check-sigs` to
-   `nix copy` and `nix flake archive`, and our extra substituters use `trusted=true`. Inside our private corporate
-   network, this keeps key distribution simple while we stabilise the infrastructure.
-
-   > [!NOTE] Removing `--no-check-sigs`
-   > Dropping `--no-check-sigs` from `nix-cache.sh` and `post-build-hook.sh` (along with `trusted=true` on our
-   > substituters) is something I plan to fix in the future. Signing store paths on upload, letting [`ncps`] validate
-   > and re-sign cached paths, and configuring `trusted-public-keys` in our base image will give us proper
-   > cryptographic verification without changing how pipelines consume the cache.
-
-3. **GitLab's 2GB cache limit still applies to `.nix-cache`**: The `file://` cache inside GitLab CI still fails with
+2. **The local `file://` cache still uses `trusted=true`**: Both `nix-cache.sh` and `post-build-hook.sh` no longer pass
+   `--no-check-sigs`, and our [`ncps`] substituter verifies cryptographic signatures through
+   `$NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS`. Only the local GitLab directory cache
+   (`file://$CI_PROJECT_DIR/.nix-cache?priority=10&trusted=true`) keeps `trusted=true`, because runners copy locally
+   built outputs into that folder without signing them locally. Once we retire the local `.nix-cache` layer in favour
+   of [`ncps`], that last `trusted=true` disappears as well.
+3. **Cache poisoning protection (`requireTrustedSignature = true`)**: Network access to [`ncps`] is already restricted
+   by IP address so only our GitLab runners can upload paths. Even with that IP restriction, an untrusted or compromised
+   job on a runner could still push tampered store paths because [`ncps`] currently accepts unsigned uploads. The next
+   step is to sign build outputs in CI and enable `requireTrustedSignature = true` in [`ncps`], so the server rejects
+   any uploaded path that does not carry a trusted signature.
+4. **GitLab's 2GB cache limit still applies to `.nix-cache`**: The `file://` cache inside GitLab CI still fails with
    `EntityTooLarge` if it grows past 2GB. Note also that `nix flake archive` archives the current flake (`self`) along
    with its inputs, which adds a small new source tree on every commit. On [`ncps`], scheduled LRU eviction cleans old
    entries automatically; pairing `.nix-cache` with one or more remote binary caches gives us an easy exit path once our
    remote cache layer stays reliable under load.
-4. **Immediate mode adds per-build latency**: In immediate mode, Nix waits for `post-build-hook.sh` after each built
+5. **Immediate mode adds per-build latency**: In immediate mode, Nix waits for `post-build-hook.sh` after each built
    derivation. For builds with many small derivations, deferred mode stays faster because it batches all transfers into
    one `nix copy` call at the end.
 
@@ -1050,15 +1109,17 @@ Looking back at [NixCon 2026], that first cache setup did its job. It proved tha
 GitLab runners was practical and worth the effort.
 
 This second iteration feels much more solid. Replacing our Nginx proxy with [`ncps`] gave us a real Nix-aware cache
-with uploads and LRU cleanup. Moving configuration from positional arguments to environment variables made
-`nix-cache.sh` generic, and adding [`nix flake archive`] closed the flake input caching gap that deleting
-`checks.gitlab-cache` had exposed. Adding `post-build-hook.sh` removed caching boilerplate from our CI jobs and
-unlocked multiple caching modes from 1 container image. Best of all, it answered the open question from my previous
-post: we can delete `checks.gitlab-cache` and its `linkFarm` workaround completely without losing flake input caching.
+with uploads, cryptographic signing and LRU cleanup. Moving configuration from positional arguments to environment
+variables made `nix-cache.sh` generic, allowed us to register [`ncps`]'s public key and drop `--no-check-sigs`, and
+adding [`nix flake archive`] closed the flake input caching gap that deleting `checks.gitlab-cache` had exposed. Adding
+`post-build-hook.sh` removed caching boilerplate from our CI jobs and unlocked multiple caching modes from 1 container
+image. Best of all, it answered the open question from my previous post: we can delete `checks.gitlab-cache` and its
+`linkFarm` workaround completely without losing flake input caching.
 
-We are not done yet: signed binary cache paths and removing the 2GB GitLab cache archive come next. Even so, less code
-in every repository and cleaner plumbing in Nix's own `post-build-hook` and `nix flake archive` make this a big step in
-the right direction.
+We are not done yet: enabling `requireTrustedSignature = true` in [`ncps`] to prevent cache poisoning and retiring the
+2GB GitLab `.nix-cache` archive (along with its remaining `trusted=true`) come next. Even so, less code in every
+repository, verified signatures and cleaner plumbing in Nix's own `post-build-hook` and `nix flake archive` make this a
+big step in the right direction.
 
 [NixCon 2026]: {{< ref "2026-10-04-nixcon-2026" >}}
 [Nix]: https://nixos.org/
@@ -1068,6 +1129,7 @@ the right direction.
 [`nix copy`]: https://nix.dev/manual/nix/stable/command-ref/new-cli/nix3-copy.html
 [`nix flake archive`]: https://nix.dev/manual/nix/stable/command-ref/new-cli/nix3-flake-archive.html
 [`extra-substituters`]: https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-extra-substituters
+[`extra-trusted-public-keys`]: https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-trusted-public-keys
 [Nix store URLs]: https://nix.dev/manual/nix/stable/store/types/
 [closure]: https://nix.dev/manual/nix/stable/glossary.html#gloss-closure
 [Nix 2.35 release notes]: https://discourse.nixos.org/t/nix-2-35-0-released/78914
