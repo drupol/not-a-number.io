@@ -999,10 +999,10 @@ Executing "step_script" stage of the job script 00:36
 Using effective pull policy of [if-not-present] for container <redacted>/custom-nix-image:<tag>@sha256:<digest>
 
 $ gitlab-ci-nix-cache before_script
-Setting up extra substituter (file:///builds/<redacted>/.nix-cache?priority=10&trusted=true)... 00:00
+Setting up extra substituter (file:///builds/<redacted>/.nix-cache?priority=10&trusted=true)...
 Nix will use file:///builds/<redacted>/.nix-cache?priority=10&trusted=true as an additional substituter
-Setting up extra substituter (http://<internal-redacted-ip>?priority=20&trusted=true)... 00:00
-Nix will use http://<internal-redacted-ip>?priority=20&trusted=true as an additional substituter
+Setting up extra substituter (http://<internal-redacted-ip>?priority=20)...
+Nix will use http://<internal-redacted-ip>?priority=20 as an additional substituter
 Setting up extra trusted public key (<redacted>)...
 Nix will trust <redacted> as an additional public key
 
