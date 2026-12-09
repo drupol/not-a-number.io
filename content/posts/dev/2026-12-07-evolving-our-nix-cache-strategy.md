@@ -1003,6 +1003,8 @@ Setting up extra substituter (file:///builds/<redacted>/.nix-cache?priority=10&t
 Nix will use file:///builds/<redacted>/.nix-cache?priority=10&trusted=true as an additional substituter
 Setting up extra substituter (http://<internal-redacted-ip>?priority=20&trusted=true)... 00:00
 Nix will use http://<internal-redacted-ip>?priority=20&trusted=true as an additional substituter
+Setting up extra trusted public key (<redacted>)...
+Nix will trust <redacted> as an additional public key
 
 $ nix flake check
 evaluating flake...
