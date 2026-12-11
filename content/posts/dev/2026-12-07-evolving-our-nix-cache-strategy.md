@@ -14,36 +14,34 @@ featureimagecaption: "'Sa bia de sa palla', photo taken the 12th of August 2026,
 draft: false
 ---
 
-{{< abbr title="Too Long; Didn't Read" >}}TL;DR{{</>}}: _We replaced our Nginx caching proxy with [`ncps`] so one
-server caches both upstream dependencies and our own builds. I also reworked our helper script shipped with our custom
-[Nix] image in [GitLab CI] around environment variables, added [`nix flake archive`] to cache flake inputs, and wired a
-Nix [`post-build-hook`] into the default Nix configuration. Together, these changes remove `--print-out-paths` and
-`checks.gitlab-cache` from our repositories, and enable uploads to 1 or more binary caches._
+{{< abbr title="Too Long; Didn't Read" >}}TL;DR{{</>}}: _We replaced our read-only Nginx proxy with [`ncps`] so one
+server caches both upstream dependencies and our own builds. I also reworked our helper script in [GitLab CI] around
+environment variables, added [`nix flake archive`] to cache flake inputs, and wired a Nix [`post-build-hook`] into our
+custom container image. Together, these changes remove `--print-out-paths` and `checks.gitlab-cache` from our
+repositories, enable verified signatures on our shared cache, and support uploads to 1 or more binary caches._
 
 2 months ago, in [NixCon 2026], I wrote about my ~~struggles~~ adventures setting up a [Nix] cache in [GitLab CI] on
-stateless runners. That setup worked well. It cut our pipeline duration from about 20 minutes to about 5 minutes. It
-also stopped our runners from pulling the same build dependencies over the internet on every commit.
+stateless runners. That setup worked well. It cut our pipeline duration from about 20 minutes to about 5 minutes and
+stopped our runners from pulling the same build dependencies over the internet on every commit.
 
 Once we rolled that setup out to more repositories, however, its limits became obvious. Our Nginx proxy could only
 cache upstream files, and our CI scripts were tied to one local cache directory and one style of job.
 
-In this follow-up, I show how the setup evolved. First, I explain why we replaced our Nginx proxy with [`ncps`]. Next,
-I explain the updates to our Bash helper script (`nix-cache.sh`), including caching flake inputs with
-[`nix flake archive`]. Then, I introduce Nix's [`post-build-hook`] and our small `post-build-hook.sh` script. Finally,
-I show how environment variables let 1 container image adapt to different caching strategies.
+In this follow-up, I walk through the new architecture, why we replaced Nginx with [`ncps`], how `nix-cache.sh` and
+`post-build-hook.sh` work together, and the security and operational trade-offs that still require care.
 
 <!--break-->
 
 ## Where the previous setup fell short
 
-In the [previous setup]({{< ref "2026-10-04-nixcon-2026" >}}), each Gitlab CI job called a helper script named
+In the [previous setup]({{< ref "2026-10-04-nixcon-2026" >}}), each GitLab CI job called a helper script named
 `gitlab-ci-nix-cache` in `before_script` and `after_script`:
 
 - `before_script` received a single directory path (`"$CI_PROJECT_DIR/$NIX_CACHE_DIR"`) and added it as a local
   substituter (`file://...`) with priority `10`.
 - The job script had to run `nix flake check --print-out-paths > nix-out-paths` to record the built store paths in a file.
 - `after_script` read `nix-out-paths` and ran [`nix copy`] to copy those closures into `"$CI_PROJECT_DIR/$NIX_CACHE_DIR"`.
-- Gitlab CI automatically save and restore the content of that folder `"$CI_PROJECT_DIR/$NIX_CACHE_DIR"` at each build.
+- GitLab CI automatically saves and restores the content of `"$CI_PROJECT_DIR/$NIX_CACHE_DIR"` on each build.
 
 This approach solved the immediate problem, but it introduced 3 clear friction points:
 
@@ -60,15 +58,39 @@ This approach solved the immediate problem, but it introduced 3 clear friction p
 Nothing exposes the shortcuts in a conference prototype faster than rolling it out to ten real repositories !
 {{< /alert >}}
 
-We needed a cleaner split of responsibilities. The container image should provide generic building blocks. Each
-pipeline should choose its caching strategy through environment variables, without changing the scripts or the Nix
-commands or our custom Nix image.
+We needed a cleaner split of responsibilities. Each repository should stay focused on its own Nix code, while our
+custom CI image and shared cache handle caching through environment variables.
+
+{{< figure-code caption="Architectural shift from per-repository workarounds to a shared Nix binary cache" >}}
+
+{{< mermaid >}}
+flowchart LR
+subgraph Before["Before (October 2026)"]
+direction TB
+B_JOB["CI job (--print-out-paths + cache.nix)"] --> B_DIR["Local .nix-cache (2GB)"]
+B_JOB --> B_NGINX["Nginx proxy (read-only)"]
+B_NGINX --> B_UP["cache.nixos.org"]
+end
+subgraph After["After (December 2026)"]
+direction TB
+A_JOB["CI job (plain Nix + post-build-hook)"] --> A_DIR["Local .nix-cache (priority 10)"]
+A_JOB --> A_NCPS["ncps: proxy + signed cache (priority 20)"]
+A_NCPS --> A_UP["cache.nixos.org (priority 40)"]
+end
+Before ==> After
+{{< /mermaid >}}
+
+{{< /figure-code >}}
 
 ## Replacing our Nginx proxy with `ncps`
 
 In [NixCon 2026], our internal cache server (`internal-binary-cache`) was a plain Nginx HTTP caching proxy in front of
-`cache.nixos.org`. It kept local copies of upstream files, **but it had one major limitation**: it could not store the
+`cache.nixos.org`. It kept local copies of upstream files, **but it had 1 major limitation**: it could not store the
 build outputs of our own internal projects built with Nix.
+
+Because we run on a **self-managed corporate infrastructure**, hosted SaaS caches such as [Cachix] were out of scope.
+Self-hosted upload caches such as [Celler] or raw S3 buckets handle build uploads, **but** they do not act as a
+pull-through proxy for `cache.nixos.org`, which would leave us maintaining 2 separate services.
 
 We replaced that Nginx-only proxy completely with [`ncps`] (Nix Cache Proxy Server). Moving to [`ncps`] gave us 4 clear
 advantages:
@@ -86,7 +108,8 @@ advantages:
 
 Our NixOS configuration for the cache server fits in one concise module:
 
-{{< figure-code caption="Declarative NixOS configuration for `ncps` replacing our Nginx proxy" >}}
+<details>
+<summary>Declarative NixOS configuration for <code>ncps</code> replacing our Nginx proxy</summary>
 
 ```nix {lineNos=inline}
 { config, lib, ... }:
@@ -123,7 +146,7 @@ Our NixOS configuration for the cache server fits in one concise module:
 }
 ```
 
-{{< /figure-code >}}
+</details>
 
 {{< alert icon="comment" >}}
 Replacing a hand-tuned Nginx caching proxy with a declarative NixOS service that also accepts `nix copy` uploads and
@@ -467,7 +490,8 @@ variable (as a space-separated list).
 In our custom Nix container image (`package.nix`), I packaged both scripts with [`writeShellApplication`] and
 registered `post-build-hook.sh` directly inside `nixConf`:
 
-{{< figure-code caption="Packaging the cache scripts and enabling `post-build-hook` in our custom Nix container image" >}}
+<details>
+<summary>Our custom Nix container image</summary>
 
 ```nix {lineNos=inline}
 {
@@ -530,7 +554,18 @@ dockerTools.buildImage {
 }
 ```
 
-{{< /figure-code >}}
+</details>
+
+> [!WARNING] Container-only assumptions in `nixConf`
+> The details in this configuration assume an **ephemeral, single-user CI container** with no `nix-daemon`:
+>
+> - **`trusted-users = [ "root" "*" ]`**: Inside an isolated, single-user container, this lets CI jobs configure
+>   substituters freely. Do **not** copy `trusted-users = [ "*" ]` to a multi-user NixOS or Linux host running
+>   `nix-daemon`, where trusted-user privileges are effectively equivalent to `root`.
+> - **Environment variables in `post-build-hook`**: In single-user mode, Nix invokes `post-build-hook` directly from
+>   the job process, so the hook inherits `$NIX_OUT_PATHS_FILE` and `$NIX_CACHE_UPLOAD_URL`. On a multi-user host using
+>   `nix-daemon`, the daemon runs the hook under its own environment (as `root`), so client shell variables do not reach
+>   the hook.
 
 Putting `post-build-hook` in the image changed how our CI jobs look. A `nix flake check` job no longer needs
 `--print-out-paths` or output redirection:
@@ -577,7 +612,7 @@ The best caching code in a CI job script is no caching code at all !
 ## 1 hook, 3 behaviours
 
 Once `post-build-hook` is in place, it opens the door to a clean trick: **let the same hook behave differently depending
-on the environment variables set in the Gitlab job**.
+on the environment variables set in the GitLab job**.
 
 <details>
 
@@ -654,8 +689,9 @@ I prefer this mode for standard GitLab CI jobs for 3 reasons:
 - **Deduplicated, batched uploads**: Uploading once at the end avoids running `nix copy` dozens of times and groups all
   upload logs into collapsible sections.
 - **Clean fit with GitLab's cache lifecycle**: GitLab runs [`after_script`] right before archiving the local cache
-  directory, and it runs [`after_script`] even if the main script fails. Paths built before a failure can still reach
-  the cache.
+  directory, and it runs [`after_script`] on most job failures too (subject to `after_script`'s own timeout, and not on
+  runner crashes or cancelled jobs). Note that GitLab only saves the `.nix-cache` archive on a failed job if you set
+  `cache:when: always`, whereas uploads to a remote cache such as [`ncps`] happen directly during `after_script`.
 
 ### Mode 2: Immediate upload mode (`$NIX_OUT_PATHS_FILE` is unset, `$NIX_CACHE_UPLOAD_URL` is set)
 
@@ -665,9 +701,9 @@ soon as Nix builds a derivation, the hook runs `nix copy --to "$upload_url" "${o
 
 This mode opens the door to workflows where `after_script` is absent or too late:
 
-- **Parallel and matrix builds**: Imagine a pipeline that builds ten container images in parallel. With immediate mode
-  pointing at a shared HTTP binary cache, shared intermediate derivations become available to sibling jobs as soon as
-  the first runner builds them.
+- **Parallel and matrix builds**: Imagine a pipeline that builds 10 container images in parallel. While 2 jobs that
+  start at the exact same instant can still race on the same derivation, immediate mode lets later or staggered sibling
+  jobs reuse shared intermediate derivations as soon as the first runner finishes them.
 - **Jobs without `after_script`**: Any job or standalone container run that uses our base image can populate a remote
   binary cache by setting a single environment variable (`$NIX_CACHE_UPLOAD_URL`).
 - **Long-running builds**: If a job hits a runner timeout before `after_script` can run, derivations built earlier in
@@ -680,9 +716,11 @@ This guarantees that the same container image works cleanly in local tests, air-
 you do not want caching side effects.
 
 > [!TIP]
-> Notice that both `post-build-hook.sh` and `nix-cache.sh` deliberately print warnings and exit `0` when an upload
-> fails. **A binary cache is an optimisation**. It should never break a build when a cache server is down for
-> maintenance.
+> Both `post-build-hook.sh` and `nix-cache.sh` deliberately print warnings and exit `0` when an upload fails. **A
+> binary cache is an optimisation**, so a cache outage should never break a valid build. The trade-off is observability:
+> silent warnings can mask a broken cache unless you monitor `ncps` logs or upload failure rates, and setting explicit
+> Nix network timeouts (such as `connect-timeout` and `stalled-download-timeout`) helps prevent a stalled server from
+> hanging a job.
 
 ## Putting it together in GitLab CI
 
@@ -840,20 +878,7 @@ Scripts-->>CI: Always exit 0
 
 Want to skip GitLab's local directory cache completely and stream every build directly to the shared HTTP binary cache
 instead ? You do not have to edit a single script. You simply configure the job without `$NIX_OUT_PATHS_FILE`, `cache`
-or `after_script`:
-
-```yaml {lineNos=inline}
-nix-build:
-  image: $CI_REGISTRY/<group>/<project>/custom-nix-image:<tag>@sha256:<digest>
-  variables:
-    NIX_CACHE_UPLOAD_URL: "http://internal-binary-cache/upload?compression=zstd"
-    NIX_CONF_EXTRA_SUBSTITUTERS: "http://internal-binary-cache?priority=20"
-    NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS: "internal-binary-cache:<base64-public-key>"
-  before_script:
-    - gitlab-ci-nix-cache before_script
-  script:
-    - nix build .#project
-```
+or `after_script`.
 
 Because `$NIX_OUT_PATHS_FILE` is unset, `post-build-hook.sh` runs in immediate upload mode and publishes each build
 output as soon as Nix builds it. If you also want flake inputs archived in this mode, keep
@@ -937,31 +962,14 @@ Less code is better code, and solving flake input caching once in `nix-cache.sh`
 every repository is a much cleaner win !
 {{< /alert >}}
 
-## What this solves, and what still needs care
+## Security, trade-offs and remaining caveats
 
-This evolution removes most of the rough edges from our first version, **but it is not magic**. It helps to be clear
-about what changed and what still requires attention.
-
-### What improved
-
-- **No more `cache.nix` boilerplate**: Repositories no longer maintain synthetic `checks.gitlab-cache` derivations with
-  `inputDerivation` and [`linkFarm`].
-- **Automatic flake input caching**: When `flake.nix` is present, `gitlab-ci-nix-cache after_script` runs
-  [`nix flake archive`] so fresh runners fetch locked inputs from our caches instead of downloading them on every run.
-- **Verified signatures for our shared cache**: `gitlab-ci-nix-cache before_script` registers [`ncps`]'s public key via
-  `$NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS`. Both scripts no longer pass `--no-check-sigs`, and our HTTP substituter no
-  longer needs `trusted=true`.
-- **Clean job scripts**: Consuming repositories run standard Nix commands with zero caching flags or output
-  redirection.
-- **1 or more cache backends**: A job can read from and write to any combination of local `file://` caches, HTTP
-  binary caches or other Nix store URLs, with options such as `priority` and `compression=zstd`.
-- **Flexible upload timing**: Environment variables select between batched uploads (`after_script`), immediate uploads
-  (`post-build-hook`) or no uploads at all.
-- **Cleaner logs and safer failures**: Collapsible GitLab sections keep logs tidy, and upload errors never break a
-  valid build.
+This evolution removes most of the rough edges from our first version, **but it is not magic**. Below is an example
+build log from a warm-cache pipeline (illustrative only), followed by the security and operational limits that still
+some attention.
 
 <details>
-<summary>An example of Gitlab build log</summary>
+<summary>An example of a GitLab CI build log</summary>
 
 ```
 Running with gitlab-runner 19.5.4 (676142bb) on <redacted>, system ID: <redacted>
@@ -1077,55 +1085,60 @@ Duration 57 seconds
 
 </details>
 
-### Remaining caveats
+### Security and trust boundaries
 
-1. **`post-build-hook` only runs for local builds**: Nix does **not** run `post-build-hook` when it substitutes a store
-   path from a binary cache or fetches a flake input. It only runs the hook when it builds a derivation locally. When a
-   locally built derivation (such as a `treefmt` wrapper) references upstream tools at runtime, `nix copy` includes
-   those tools in its closure for every cache listed in `$NIX_CACHE_UPLOAD_URL`. Flake inputs are handled separately by
-   [`nix flake archive`] in `after_script`, while store paths substituted directly from upstream without a local build
-   are served by whichever shared or pull-through caches you list in `$NIX_CONF_EXTRA_SUBSTITUTERS`.
-2. **The local `file://` cache still uses `trusted=true`**: Both `nix-cache.sh` and `post-build-hook.sh` no longer pass
-   `--no-check-sigs`, and our [`ncps`] substituter verifies cryptographic signatures through
-   `$NIX_CONF_EXTRA_TRUSTED_PUBLIC_KEYS`. Only the local GitLab directory cache
-   (`file://$CI_PROJECT_DIR/.nix-cache?priority=10&trusted=true`) keeps `trusted=true`, because runners copy locally
-   built outputs into that folder without signing them locally. Once we retire the local `.nix-cache` layer in favour
-   of [`ncps`], that last `trusted=true` disappears as well.
-3. **Cache poisoning protection (`requireTrustedSignature = true`)**: Network access to [`ncps`] is already restricted
-   by IP address so only our GitLab runners can upload paths. Even with that IP restriction, an untrusted or compromised
-   job on a runner could still push tampered store paths because [`ncps`] currently accepts unsigned uploads. The next
-   step is to sign build outputs in CI and enable `requireTrustedSignature = true` in [`ncps`], so the server rejects
-   any uploaded path that does not carry a trusted signature.
-4. **GitLab's 2GB cache limit still applies to `.nix-cache`**: The `file://` cache inside GitLab CI still fails with
-   `EntityTooLarge` if it grows past 2GB. Note also that `nix flake archive` archives the current flake (`self`) along
-   with its inputs, which adds a small new source tree on every commit. On [`ncps`], scheduled LRU eviction cleans old
-   entries automatically; pairing `.nix-cache` with one or more remote binary caches gives us an easy exit path once our
-   remote cache layer stays reliable under load.
-5. **Immediate mode adds per-build latency**: In immediate mode, Nix waits for `post-build-hook.sh` after each built
-   derivation. For builds with many small derivations, deferred mode stays faster because it batches all transfers into
-   one `nix copy` call at the end.
+1. **Signature laundering and branch trust boundaries (`requireTrustedSignature = true`)**: Our corporate GitLab instance
+   is private with strict user onboarding (no anonymous or external merge requests), and network access to [`ncps`] is
+   restricted by IP address to our GitLab runners. Even so, [`ncps`] currently accepts unsigned uploads and signs them
+   with its own key (_a risk known as **signature laundering**_). Verifying [`ncps`]'s public key on download proves the
+   path came from [`ncps`], not that the upload originated from a reviewed build. For stronger defence in depth,
+   enabling `requireTrustedSignature = true` in [`ncps`] should be paired with exposing the CI signing private key only
+   to **protected branches and tags** (e.g., via GitLab protected variables). That way, unreviewed feature branches can read
+   from [`ncps`] without being able to write to it, preserving the same separation that GitLab enforces by default
+   between protected and unprotected caches.
+2. **Confidentiality of `self` with `nix flake archive`**: `nix flake archive` uploads the current repository (`self`)
+   alongside its locked inputs. Moving from per-project GitLab caches to a shared [`ncps`] instance changes the
+   confidentiality boundary: any runner or host that can read [`ncps`] can potentially fetch those archived source
+   trees. In our setup, the projects sharing this [`ncps`] instance belong to the same internal access boundary, so this
+   is _IMO_ acceptable. If you adopt this pattern across projects with different confidentiality levels, use separate [`ncps`]
+   instances per trust boundary.
+
+### Operational caveats
+
+1. **`post-build-hook` does not run for substituted paths**: Nix only runs `post-build-hook` after a local build, not
+   when it substitutes a prebuilt store path from an upstream cache. With [`ncps`] in `$NIX_CONF_EXTRA_SUBSTITUTERS`,
+   the pull-through proxy caches those upstream paths automatically. However, if you use only a local `file://` cache
+   with no pull-through proxy behind it, a substituted path reaches `.nix-cache` only if it belongs to the runtime
+   closure of a locally built derivation.
+2. **Keeping GitLab's local `.nix-cache` (`trusted=true`, 2GB limit and overhead)**: The local `file://` cache still
+   requires `trusted=true` (_runners copy unsigned outputs into that folder_) and still fails with `EntityTooLarge` past
+   2GB (with `nix flake archive` adding a small `self` tree on each commit). Removing it may even make builds faster:
+   every job currently waits for GitLab to download and extract the entire cache archive before running, then
+   re-compress and upload the whole directory at the end, whereas [`ncps`] only transfers the exact store paths each job
+   needs. Once we measure `ncps`-only pipelines against the two-tier setup on the same repositories, retiring
+   `.nix-cache` will remove the 2GB limit, the extra transfer overhead and the last `trusted=true` flag.
+3. **Immediate mode adds per-build latency**: In immediate mode, Nix waits synchronously for `post-build-hook.sh` after
+   each built derivation. For builds with many small derivations, deferred mode stays faster because it batches all
+   transfers into one single `nix copy` call at the end.
 
 ## Wrapping up
 
-Looking back at [NixCon 2026], that first cache setup did its job. It proved that caching Nix builds on stateless
-GitLab runners was practical and worth the effort.
+Looking back at [NixCon 2026], the real win of this second iteration is not any single tool, but **where
+responsibilities live**. Consuming repositories no longer maintain `cache.nix` files or wrap commands with
+`--print-out-paths`. Instead, 1 custom Nix image, 2 small environment-driven scripts and 1 shared [`ncps`] service
+handle upstream proxying, build outputs and flake inputs across every project.
 
-This second iteration feels much more solid. Replacing our Nginx proxy with [`ncps`] gave us a real Nix-aware cache
-with uploads, cryptographic signing and LRU cleanup. Moving configuration from positional arguments to environment
-variables made `nix-cache.sh` generic, allowed us to register [`ncps`]'s public key and drop `--no-check-sigs`, and
-adding [`nix flake archive`] closed the flake input caching gap that deleting `checks.gitlab-cache` had exposed. Adding
-`post-build-hook.sh` removed caching boilerplate from our CI jobs and unlocked multiple caching modes from 1 container
-image. Best of all, it answered the open question from my previous post: we can delete `checks.gitlab-cache` and its
-`linkFarm` workaround completely without losing flake input caching.
+2 concrete steps come next:
 
-We are not done yet: enabling `requireTrustedSignature = true` in [`ncps`] to prevent cache poisoning and retiring the
-2GB GitLab `.nix-cache` archive (along with its remaining `trusted=true`) come next. Even so, less code in every
-repository, verified signatures and cleaner plumbing in Nix's own `post-build-hook` and `nix flake archive` make this a
-big step in the right direction.
+1. Sign build outputs on protected branches and enable `requireTrustedSignature = true` in [`ncps`] to close the
+   signature laundering gap.
+2. Benchmark `ncps`-only runs against the combined `.nix-cache` + `ncps` setup so we can retire GitLab's 2GB cache
+   archive (and its remaining `trusted=true`) with real numbers.
 
 [NixCon 2026]: {{< ref "2026-10-04-nixcon-2026" >}}
 [Nix]: https://nixos.org/
 [GitLab CI]: https://docs.gitlab.com/ci/
+[Cachix]: https://www.cachix.org/
 [`post-build-hook`]: https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-post-build-hook
 [official `post-build-hook` recipe]: https://nix.dev/guides/recipes/post-build-hook.html
 [`nix copy`]: https://nix.dev/manual/nix/stable/command-ref/new-cli/nix3-copy.html
@@ -1143,3 +1156,4 @@ big step in the right direction.
 [`ncps`]: https://github.com/kalbasit/ncps
 [NixOS/nix#9570]: https://github.com/NixOS/nix/issues/9570
 [this NixOS Discourse thread]: https://discourse.nixos.org/t/provide-flake-nixpkgs-input-from-a-binary-cache/72577/4
+[Celler]: https://github.com/celler-cache/celler
